@@ -307,6 +307,70 @@ def test_out_of_window_hijack_check_cannot_trigger_pool():
         pool.trigger_hijack_rebate(pid, c_early)
 
 
+def test_fourth_invalid_origin_detected_not_truncated_and_limit_exceeded_fails_safe():
+    """Regression: invalid 4th sorted live origin must trigger RPKI_INVALID_HIJACK; >8 origins -> ORACLE_UNAVAILABLE."""
+    # Case A: 4 origins where the 4th sorted ASN (64500) is RPKI invalid_asn -> MUST NOT seal RPKI_VALID!
+    four_origins_ni = (
+        200,
+        '{"status":"ok","data":{"asns":["13335","13336","13337","64500"],"prefix":"1.1.1.0/24"}}',
+    )
+    rpki_four = {
+        "13335": (200, '{"status":"ok","data":{"status":"valid","validating_roas":[{"origin":"13335"}]}}'),
+        "13336": (200, '{"status":"ok","data":{"status":"valid","validating_roas":[{"origin":"13336"}]}}'),
+        "13337": (200, '{"status":"ok","data":{"status":"valid","validating_roas":[{"origin":"13337"}]}}'),
+        "64500": (200, '{"status":"ok","data":{"status":"invalid_asn","validating_roas":[{"origin":"13335"}]}}'),
+    }
+    _, _, oracle, pool, _, set_caller, _ = load_bgp_env(
+        netinfo_resp=four_origins_ni,
+        rpki_map=rpki_four,
+        chain_datetime="2026-12-07T02:00:00Z",
+    )
+    set_caller("0x2222222222222222222222222222222222222222")
+    cid4 = oracle.register_check("1.1.1.0/24", 13335, 0)
+    assert oracle.verify_route_origin(cid4) == "RPKI_INVALID_HIJACK"
+    chk4 = oracle.get_check(cid4)
+    assert chk4["live_asns"] == [13335, 13336, 13337, 64500]
+    assert chk4["reason"] == "live_origin_as64500_invalid_asn"
+
+    # Case B: > MAX_SUPPORTED_LIVE_ORIGINS (9 origins) -> fail closed as ORACLE_UNAVAILABLE (never truncate!)
+    nine_origins_ni = (
+        200,
+        '{"status":"ok","data":{"asns":["1001","1002","1003","1004","1005","1006","1007","1008","64500"],"prefix":"1.1.1.0/24"}}',
+    )
+    _, _, oracle2, _, _, set_caller2, _ = load_bgp_env(netinfo_resp=nine_origins_ni)
+    set_caller2("0x2222222222222222222222222222222222222222")
+    cid9 = oracle2.register_check("1.1.1.0/24", 1001, 0)
+    assert oracle2.verify_route_origin(cid9) == "ORACLE_UNAVAILABLE"
+    assert oracle2.get_check(cid9)["reason"] == "live_origin_limit_exceeded_9_gt_8"
+
+
+def test_malformed_and_out_of_range_asns_fail_safe_as_oracle_unavailable():
+    """Regression: malformed (['bad']) or out-of-range ASN entries must NOT silently become UNANNOUNCED."""
+    bad_asn_cases = [
+        ('{"status":"ok","data":{"asns":["bad"],"prefix":"1.1.1.0/24"}}', "netinfo_malformed_asn_entry"),
+        ('{"status":"ok","data":{"asns":["13335","bad"],"prefix":"1.1.1.0/24"}}', "netinfo_malformed_asn_entry"),
+        ('{"status":"ok","data":{"asns":[null],"prefix":"1.1.1.0/24"}}', "netinfo_malformed_asn_entry"),
+        ('{"status":"ok","data":{"asns":[true],"prefix":"1.1.1.0/24"}}', "netinfo_malformed_asn_entry"),
+        ('{"status":"ok","data":{"asns":["0"],"prefix":"1.1.1.0/24"}}', "netinfo_asn_out_of_range"),
+        ('{"status":"ok","data":{"asns":["4294967296"],"prefix":"1.1.1.0/24"}}', "netinfo_asn_out_of_range"),
+        ('{"status":"ok","data":{"asns":[-5],"prefix":"1.1.1.0/24"}}', "netinfo_asn_out_of_range"),
+    ]
+    for body, expected_reason in bad_asn_cases:
+        _, _, oracle, _, _, set_caller, _ = load_bgp_env(netinfo_resp=(200, body))
+        set_caller("0x2222222222222222222222222222222222222222")
+        cid = oracle.register_check("1.1.1.0/24", 13335, 0)
+        assert oracle.verify_route_origin(cid) == "ORACLE_UNAVAILABLE"
+        assert oracle.get_check(cid)["reason"] == expected_reason
+
+    # Legitimate empty ASN list [] still cleanly classifies as UNANNOUNCED
+    _, _, oracle_empty, _, _, set_caller_e, _ = load_bgp_env(
+        netinfo_resp=(200, '{"status":"ok","data":{"asns":[],"prefix":"1.1.1.0/24"}}')
+    )
+    set_caller_e("0x2222222222222222222222222222222222222222")
+    cid_e = oracle_empty.register_check("1.1.1.0/24", 13335, 0)
+    assert oracle_empty.verify_route_origin(cid_e) == "UNANNOUNCED"
+
+
 if __name__ == "__main__":
     passed = 0
     for name, fn in sorted(globals().items()):

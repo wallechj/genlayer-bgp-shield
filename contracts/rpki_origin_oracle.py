@@ -10,6 +10,7 @@ import typing
 RIPESTAT_NETINFO_BASE = "https://stat.ripe.net/data/network-info/data.json"
 RIPESTAT_RPKI_BASE = "https://stat.ripe.net/data/rpki-validation/data.json"
 VALID_RPKI_STATES = ("valid", "invalid_asn", "invalid_length", "unknown")
+MAX_SUPPORTED_LIVE_ORIGINS = 8
 
 
 def canonical_json(data: typing.Any) -> str:
@@ -57,7 +58,10 @@ def validate_asn(asn: int, allow_zero: bool = False) -> int:
 
 
 def parse_ripestat_network_info(raw_json: str) -> dict:
-    """Parse RIPEstat network-info payload safely; returns ok=False on malformed or non-ok status."""
+    """
+    Parse RIPEstat network-info payload safely; returns ok=False on malformed/non-ok payloads
+    or any malformed/out-of-range ASN entry (never silently drops bad entries into UNANNOUNCED).
+    """
     try:
         payload = json.loads(raw_json)
     except Exception:
@@ -72,13 +76,28 @@ def parse_ripestat_network_info(raw_json: str) -> dict:
     raw_asns = data.get("asns")
     if not isinstance(raw_asns, list):
         return {"ok": False, "error": "netinfo_invalid_asns", "asns": [], "prefix": ""}
+
     asns = []
     for item in raw_asns:
-        s = str(item).strip().upper().removeprefix("AS")
-        if re.match(r"^\d+$", s):
+        if isinstance(item, bool):
+            return {"ok": False, "error": "netinfo_malformed_asn_entry", "asns": [], "prefix": ""}
+        if isinstance(item, int):
+            val = item
+        elif isinstance(item, str):
+            s = item.strip().upper()
+            if s.startswith("AS"):
+                s = s[2:]
+            if not re.match(r"^\d+$", s):
+                return {"ok": False, "error": "netinfo_malformed_asn_entry", "asns": [], "prefix": ""}
             val = int(s)
-            if val not in asns:
-                asns.append(val)
+        else:
+            return {"ok": False, "error": "netinfo_malformed_asn_entry", "asns": [], "prefix": ""}
+
+        if not (1 <= val <= 4_294_967_295):
+            return {"ok": False, "error": "netinfo_asn_out_of_range", "asns": [], "prefix": ""}
+        if val not in asns:
+            asns.append(val)
+
     asns.sort()
     return {
         "ok": True,
@@ -123,34 +142,42 @@ def classify_bgp_rpki_verdict(
 ) -> dict:
     """
     Deterministic RFC 6811 BGP origin x RPKI ROA classification:
-    - Live BGP mode (suspected_asn == 0): inspects live announcing ASNs from RIPEstat network-info
-      and their corresponding RPKI ROA validation states.
+    - Live BGP mode (suspected_asn == 0): inspects ALL live announcing ASNs from RIPEstat
+      network-info and their corresponding RPKI ROA validation states.
+      * Any live origin ASN missing a valid RPKI result -> ORACLE_UNAVAILABLE (fail closed).
       * Any live origin ASN with 'invalid_asn' or 'invalid_length' -> RPKI_INVALID_HIJACK.
       * No live announcing ASN -> UNANNOUNCED.
-      * All live ASNs 'valid' and expected_asn announcing -> RPKI_VALID.
       * Any live ASN 'unknown' (no covering ROA) -> NO_ROA_COVERAGE.
-      * Live ASN(s) valid under ROA but expected_asn not among them -> ORIGIN_MISMATCH.
+      * All live ASNs 'valid' and expected_asn announcing -> RPKI_VALID.
+      * All live ASNs 'valid' under ROA but expected_asn not among them -> ORIGIN_MISMATCH.
     - Explicit ROA audit mode (suspected_asn > 0): checks whether suspected_asn is RPKI-invalid
       against the prefix's published ROAs (never used for automatic live-hijack pool payouts).
     """
     if suspected_asn > 0:
         st = rpki_results.get(str(suspected_asn), "")
+        if st not in VALID_RPKI_STATES:
+            return {"status": "ORACLE_UNAVAILABLE", "reason": f"missing_rpki_result_as{suspected_asn}"}
         if st in ("invalid_asn", "invalid_length"):
             return {"status": "RPKI_INVALID_AUDIT", "reason": f"as{suspected_asn}_{st}"}
         if st == "valid":
             return {"status": "RPKI_VALID_AUDIT", "reason": f"as{suspected_asn}_valid"}
-        return {"status": "NO_ROA_COVERAGE", "reason": f"as{suspected_asn}_{st or 'unknown'}"}
+        return {"status": "NO_ROA_COVERAGE", "reason": f"as{suspected_asn}_{st}"}
 
     if not live_asns:
         return {"status": "UNANNOUNCED", "reason": "no_active_bgp_origin_asn"}
 
     for asn in live_asns:
         st = rpki_results.get(str(asn), "")
+        if st not in VALID_RPKI_STATES:
+            return {"status": "ORACLE_UNAVAILABLE", "reason": f"missing_rpki_result_as{asn}"}
+
+    for asn in live_asns:
+        st = rpki_results[str(asn)]
         if st in ("invalid_asn", "invalid_length"):
             return {"status": "RPKI_INVALID_HIJACK", "reason": f"live_origin_as{asn}_{st}"}
 
     for asn in live_asns:
-        st = rpki_results.get(str(asn), "")
+        st = rpki_results[str(asn)]
         if st == "unknown":
             return {"status": "NO_ROA_COVERAGE", "reason": f"live_origin_as{asn}_no_roa"}
 
@@ -165,8 +192,10 @@ class RPKIOriginOracle(gl.Contract):
 
     - Independent validators query RIPEstat network-info (live announcing ASNs) and RIPEstat
       rpki-validation (Routinator ROA verification) under gl.eq_principle.strict_eq.
-    - Fail-safe parsing seals ORACLE_UNAVAILABLE on HTTP errors, non-'ok' RIPEstat status, or
-      malformed HTTP-200 JSON payloads rather than crashing or producing false hijacks.
+    - Strict live-origin handling: validates EVERY returned live origin ASN (up to
+      MAX_SUPPORTED_LIVE_ORIGINS = 8) without truncation, fails closed with ORACLE_UNAVAILABLE
+      if the supported origin limit is exceeded, and rejects any malformed or out-of-range ASN
+      entry as ORACLE_UNAVAILABLE instead of silently dropping it into UNANNOUNCED.
     - Records authoritative chain timestamp (gl.message_raw['datetime']) and canonical SHA-256
       evidence digest for synchronous consumption by RouteProtectionPool.
     """
@@ -248,7 +277,16 @@ class RPKIOriginOracle(gl.Contract):
                         "roa_count": 0,
                     })
 
-                live_asns = ni["asns"][:3]
+                live_asns = ni["asns"]
+                if suspected_asn == 0 and len(live_asns) > MAX_SUPPORTED_LIVE_ORIGINS:
+                    return canonical_json({
+                        "status": "ORACLE_UNAVAILABLE",
+                        "reason": f"live_origin_limit_exceeded_{len(live_asns)}_gt_{MAX_SUPPORTED_LIVE_ORIGINS}",
+                        "live_asns": live_asns,
+                        "rpki_results": {},
+                        "roa_count": 0,
+                    })
+
                 target_asns = [suspected_asn] if suspected_asn > 0 else live_asns
                 rpki_results = {}
                 max_roas = 0
